@@ -1,0 +1,73 @@
+Z zybo_wyniki_sec.ipynb dla
+`
+print(f"Czas ZAPISU (Python -> FPGA): {(t_end_write - t_start_write)*1000:.3f} ms")
+print(f"Czas OBLICZEŃ (FPGA Core):    {(t_end_compute - t_start_compute)*1000:.3f} ms")
+print(f"Czas ODCZYTU (FPGA -> Python):{(t_end_read - t_start_read)*1000:.3f} ms")
+`
+
+Na wykresie kołowym pokażesz, że samo wnioskowanie (Compute) zajmuje ułamek milisekundy,
+a 95% czasu to narzut magistrali. Będzie to świetny argument obronny dla FPGA i genialny
+wstęp do rozdziału "Kierunki dalszego rozwoju" (np. użycie AXI DMA / Direct Memory Access).
+
+--------------------------------------------------------------------------------------------------
+Zużycie zasobów i pamięci (Resource Footprint)
+
+Dlaczego to ważne? Pokazuje różnice w architekturze sprzętowej platform. CPU i GPU "pożerają" megabajty pamięci RAM na załadowanie bibliotek (CUDA, PyTorch). FPGA działa na poziomie bramek logicznych i nie potrzebuje systemu operacyjnego do uruchomienia samej sieci.
+
+CPU / GPU: Mniej nić 500MB.
+
+FPGA: Otwórz plik raportu w Vivado (po implementacji) i spisz taberkę zużycia:
+
+LUT: (Look-Up Tables) - logika.
+
+FF: (Flip-Flops) - rejestry.
+
+DSP: (Digital Signal Processors) - klocki do mnożenia wag.
+
+BRAM: (Block RAM) - pamięć podręczna na wagi i obrazek.
+Wniosek do pracy: Porównaj te światy: "Programowy" (ogromny narzut na pamięć operacyjną, elastyczność) vs "Sprzętowy" (wykorzystanie zaledwie kilku tysięcy fizycznych tranzystorów i zero zewnętrznego RAM-u podczas samej inferencji).
+
+-----------------------------------------------
+Jitter
+
+Jitter FPGA w Pythonie (Bardzo ważne): Wykres Testu C dla FPGA w tej konfiguracji
+pokaże wahania wynikające z działania systemu Linux Ubuntu (na którym bazuje PYNQ)
+oraz interpretera Python. Sam układ FPGA po wywołaniu sygnału AP_START rozwiązuje
+równania matematyczne sieci w ściśle określonej, stałej co do pojedynczego cyklu
+zegara liczbie taktów. Jeśli chciałbyś pokazać tzw. pure hardware latency,
+mierzyłbyś to oscyloskopem (sprawdzając piny) lub sprzętowym timerem AXI Timer w Vivado.
+
+Transfer (Wąskie Gardło): FPGA wygrywa wydajnością energetyczną. Jeśli Twoje GPU
+wyciąga 420 FPS/Watt, to FPGA robiące (szacunkowo) 50 FPS przy zaledwie 2.5W da
+Ci współczynnik zaledwie 20 FPS/Watt. Zaznacz mocno, że wynika to z użycia powolnego
+łącza AXI Lite (zapisywanie po 1 liczbie z Pythona). Użycie modułu AXI DMA pozwoliłoby
+podbić FPS dla FPGA o kilka rzędów wielkości!
+
+----------------------------------------------
+Pomair mocy
+Ponieważ pomiar mocy na laptopowych procesorach CPU (Ryzen) z poziomu Pythona bywa
+zablokowany przez system, kod dla CPU używa zmiennej, w którą możesz wpisać wartość
+odczytaną np. z programu HWiNFO (dla Ryzena 5800H będzie to ok. 35-45W pod obciążeniem).
+Dla układu NVIDIA (RTX 3060) moc odczytamy w 100% automatycznie!
+
+----------------------------------------------
+Wąskie gardło (Bottleneck): Ponieważ przesyłamy dane przez s_axilite element po elemencie w Pythonie
+(co generuje ogromny narzut interpretera i systemu Linux), uzyskany Throughput pokaże wydajność
+całego systemu CPU-ARM + FPGA za pośrednictwem AXI Lite.
+
+----------------------------------------------
+(Moje notatki)
+Zaznacz, że model był wygenerowany dla małej sieci (zamieść ją w sprawozdaniu) z użyciem hls4ml.
+Konfiguracja była bardzo uciążliwa, dużo WARNINGÓW w trakcie tworzenia IP dla Vivado z HLS
+(Używając VItis), jak i w trakcie syntezy w Vivado. Brak możliwości użycia 'io_stream" dla configuracji
+szyny danych wejściowych, ponieważ Vitis 2025.1 nie obsługuje #pragma DATAFLOW, ktory jest dodawany
+dla 'io_stream' zamiast 'io_parallel'. Dlatego została wygenerowana siec z wejściem poprzez użycie
+s_axi, która jest bottleneck. Innej konfiguracji nie próbowaliśmy ze względu na straszne problemy z pierwotną
+konfiguracją. Ponadto warto zauwazyć, że tak bardzo prosta sieć zabiera już około 25% LUT. Pomijając fakt, że
+wygenerowany w pythonie z użcyiem hls4ml nie używa DSP i nie generuje #pragma w plikach do optymalizacji tego.
+Zrobienie efektywnej sieci lepszej od GPU wymagałoby dużej ilosc czasu na testy i własną impelemtacje znając
+HLS lub nawet wymagałoby zejścia niżej. Więc można uzyskać dobre wyniki, ale wymaga to dużej wiedzy dziedzinowej,
+ja nie posiadam. Wynik FPGA (dokładnosć) na poziomie 11% może wynikać z tych WARNIGNÓW w trakcie budowy modelu i syntezy.
+Ponadto model został napisany dal wejścia 14x14, zamiast 28x28, ponieważ nawet dla prostej sieci przyjmującej 28x28 pixeli
+model do synety potrzebuje około 100tyś LUT dla hls4ml wygenerowanego za pomocą pythona, czyli 2 razy więcej niż xc7z020 na
+Zybo Z7 udostepnia. GPU i CPU (Throughput) jest podobny dla 14x14 dla batch 1. Natomiast dla 28x28 GPU miało małą przewagę.
