@@ -1,0 +1,508 @@
+\documentclass[12pt, a4paper]{article}
+
+% Pakiety podstawowe
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage[T1]{fontenc}
+\usepackage{geometry}
+\geometry{a4paper, margin=2.5cm}
+
+% Grafika i linki
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{caption}
+
+\usepackage{listings}
+\usepackage{xcolor}
+
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.95,0.95,0.92}
+
+\lstset{
+    language=Python,
+    backgroundcolor=\color{backcolour},   
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue},
+    numberstyle=\tiny\color{codegray},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,         
+    breaklines=true,                 
+    captionpos=b,                    
+    keepspaces=true,                 
+    numbers=left,                    
+    numbersep=5pt,                  
+    showspaces=false,                
+    showstringspaces=false,
+    showtabs=false,                  
+    tabsize=4
+}
+
+\title{Porównanie CPU, GPU i FPGA jako platform dla sieci neuronowych}
+\author{Paweł Głowacki, Rafał Oszajca}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Wstęp}
+Celem projektu było porównanie efektywności uruchamianej sieci neuronowej na różnych platformach. 
+Testy wykonano na CPU (\textbf{AMD Ryzen 7 5800H CPU}), 
+GPU (\textbf{NVIDIA GeForce RTX 3060 GPU}) 
+oraz płytce FPGA (\textbf{Zybo Z7-20})
+
+\subsection{Dane treningowe}
+Do wytrenowania sieci zastosowano zbiór danych MNIST, zawierający zbiór ręcznie zapisanych cyfr w postaci monochromatycznych obrazów. W ramach wstępnego przetwarzania, oryginalne obrazy o rozdzielczości $28\times28$ pikseli zostały poddane normalizacji z wykorzystaniem predefiniowanej średniej (0.1307) oraz odchylenia standardowego (0.3081). 
+
+Następnie rozdzielczość danych wejściowych została dynamicznie zredukowana do rozmiaru $14\times14$ pikseli przy użyciu interpolacji dwuliniowej. Decyzja ta była podyktowana rygorystycznymi ograniczeniami sprzętowymi. Wygenerowanie akceleratora dla pełnej rozdzielczości obrazu za pomocą narzędzia \textbf{hls4ml} wymagałoby ponad 100 000 komórek LUT, co dwukrotnie przekracza zasoby logiczne dostępne w układzie xc7z020 na płytce Zybo Z7. 
+
+Dodatkowo, aby umożliwić weryfikację sprzętową, przetworzony zbiór testowy został wyeksportowany do płaskich tablic biblioteki \textbf{NumPy} i zapisany w formacie \textit{.npy}. Pozwoliło to na późniejsze ładowanie danych do pamięci procesora ARM z pominięciem wysokopoziomowych struktur frameworka PyTorch, co było warunkiem koniecznym do poprawnej obsługi magistrali AXI Lite.
+\subsection{Model}
+Model został przygotowany za pomocą biblioteki \textbf{PyTorch} w języku \textbf{Python}. 
+\begin{lstlisting}
+    class MyCNN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv1 = nn.Conv2d(1, 4, 3, padding=0) 
+            self.pool  = nn.MaxPool2d(2, 2)
+            self.fc2   = nn.Linear(4 * 6 * 6, 10) 
+
+        def forward(self, x):
+            x = self.pool(F.relu(self.conv1(x)))
+            x = torch.flatten(x, 1) 
+            x = self.fc2(x)
+            return x
+\end{lstlisting}
+Zastosowany model składa się z jednego bloku konwolucyjnego zdefiniowanego 
+za pomocą funkcji \textit{Conv2d}:
+\begin{lstlisting}
+    class torch.nn.Conv2d(in_channels, out_channels, kernel_size, padding)
+\end{lstlisting}
+W bloku tym ustawiono rozmiar jądra (\textit{kernel\_size}) na trzy oraz dopełnienie (\textit{padding}) na zero.
+Przyjmuje on jeden kanał wejściowy (odpowiadający monochromatycznym zdjęciom ze zbioru MNIST) i wypuszcza cztery kanały wyjściowe:
+\begin{lstlisting}
+    self.conv1 = nn.Conv2d(1, 4, 3, padding=0) 
+\end{lstlisting}
+Ustawiono również pooling, używając funkcji \textit{MaxPool2d} z rozmiarem 
+jądra ustawionym na dwa, oraz krokiem również na dwa:
+\begin{lstlisting}
+    self.pool  = nn.MaxPool2d(2, 2)
+\end{lstlisting}
+W warstwie \textit{forward} wejściowy obraz o rozmiarze $28\times28$ pikseli po przejściu przez konwolucję i funkcję aktywacji ReLU zmniejsza swój rozmiar do $26\times26$, a po operacji poolingu zostaje zredukowany do wymiaru $13\times13$ dla każdego z 4 kanałów.
+
+Następnie tak przygotowane dane wyjściowe ulegają spłaszczeniu do jednostkowymiarowego wektora 
+o długości stu czterdziestu czterech wartości ($4 \times 6 \times 6$):
+\begin{lstlisting}
+    x = torch.flatten(x, 1) 
+\end{lstlisting}
+Wektor przekazywany jest do warstwy gęstej (liniowej):
+\begin{lstlisting}
+    self.fc2   = nn.Linear(4 * 6 * 6, 10) 
+\end{lstlisting}
+gdzie osiąga ostateczną długość dziesięciu wartości, co odpowiada liczbie klas docelowych - dziesięciu cyfrom obecnym w zbiorze MNIST.
+
+\subsection{Proces uczenia modelu}
+Przed rozpoczęciem treningu model przeniesiono na urządzenie docelowe, GPU. Następnie zdefiniowano funkcję straty oraz optymalizator:
+\begin{lstlisting}
+    model.to(device_gpu)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+\end{lstlisting}
+Jako funkcję straty wybrano \textit{CrossEntropyLoss}, która jest standardowym rozwiązaniem dla problemów klasyfikacji wieloklasowej. Do aktualizacji wag sieci użyto algorytmu \textbf{Adam} ze współczynnikiem uczenia (\textit{learning rate}) ustalonym na poziomie 0.001.
+
+Proces uczenia zaplanowano na dziesięć epok, a model wprowadzono w odpowiedni tryb za pomocą funkcji \textit{train()}:
+\begin{lstlisting}
+    epochs = 10
+    print("Rozpoczecie treningu...")
+    model.train()
+\end{lstlisting}
+Główna pętla treningowa iteruje przez zdefiniowaną liczbę epok. Wewnątrz niej znajduje się druga pętla, pobierająca kolejne paczki danych z obiektu \textit{train\_loader}:
+\begin{lstlisting}
+    for epoch in range(epochs):
+        running_loss = 0.0
+        for images, labels in train_loader:
+\end{lstlisting}
+Zastosowano dodatkowy krok wstępnego przetwarzania obrazów. Zbiór MNIST domyślnie posiada obrazy o rozmiarze 28x28 pikseli, dlatego w celu dostosowania ich do architektury modelu, dynamicznie skalowano je do rozmiaru 14x14 za pomocą interpolacji dwuliniowej:
+\begin{lstlisting}
+            if images.shape[2:] != (14, 14):
+                images = F.interpolate(images, size=(14, 14), mode='bilinear', align_corners=False)
+\end{lstlisting}
+Następnie przetworzone dane wejściowe oraz odpowiadające im etykiety przenoszono do pamięci karty graficznej:
+\begin{lstlisting}
+            images, labels = images.to(device_gpu), labels.to(device_gpu)
+\end{lstlisting}
+Dla każdej iteracji wewnątrz epoki wykonywano standardowe kroki algorytmu wstecznej propagacji błędu. Najpierw zerowano gradienty z poprzedniego kroku:
+\begin{lstlisting}
+            optimizer.zero_grad()
+\end{lstlisting}
+Po czym przeprowadzano propagację w przód (\textit{forward pass}), obliczając przewidywania modelu i wartość funkcji straty dla danej paczki danych:
+\begin{lstlisting}
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+\end{lstlisting}
+Na koniec wykonywano propagację wsteczną (\textit{backward pass}) w celu wyznaczenia gradientów, a optymalizator aktualizował wagi modelu w celu minimalizacji błędu:
+\begin{lstlisting}
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item()
+\end{lstlisting}
+Po każdej epoce na standardowe wyjście wypisywano uśrednioną wartość błędu treningowego, co pozwalało na monitorowanie procesu zbieżności modelu.
+
+\subsection{Synteza sprzętowa i implementacja na platformie FPGA}
+Ostatnim etapem przygotowań była translacja wyuczonego modelu programowego na architekturę sprzętową przeznaczoną dla układu FPGA z rodziny Zynq-7000 (model Zybo Z7-20). W tym celu wykorzystano bibliotekę \textbf{hls4ml}, która konwertuje graf obliczeniowy z frameworka \textbf{PyTorch} na kod w języku C/C++ przystosowany do syntezy wysokopoziomowej (HLS).
+
+Przed właściwą konwersją dokonano kwantyzacji modelu, zmieniając domyślny, 32-bitowy typ zmiennoprzecinkowy na 16-bitowy typ stałoprzecinkowy. Przeznaczono sześć bitów na część całkowitą, co zapisano w konfiguracji translatora:
+\begin{lstlisting}
+    config['Model']['Precision'] = 'ap_fixed<16,6>'
+    config['Model']['Strategy']  = 'Resource'
+\end{lstlisting}
+Zastosowanie strategii \textit{Resource} miało na celu minimalizację zużycia zasobów logicznych. Aby model zmieścił się w ograniczonych zasobach układu, zaimplementowano skrypt analizujący liczbę parametrów w każdej warstwie. Na tej podstawie wyznaczono maksymalny, bezpieczny współczynnik ponownego użycia zasobów (\textit{ReuseFactor}), który zaaplikowano do poszczególnych warstw:
+\begin{lstlisting}
+    config['LayerName']['conv1']['ReuseFactor'] = 36
+    config['LayerName']['fc2']['ReuseFactor']   = 144
+\end{lstlisting}
+Po wygenerowaniu projektu przez narzędzie \textbf{hls4ml}, konieczna była ręczna modyfikacja pliku źródłowego \textit{myproject.cpp} w celu integracji akceleratora z systemem procesorowym (ARM Cortex-A9) znajdującym się na płytce. Przy użyciu dyrektyw \textit{pragma} dodano interfejs \textbf{AXI Lite} do sterowania przepływem danych. Próbowano realizować operację mnożenia z wykorzystaniem dedykowanych bloków \textbf{DSP48E1}, co znacząco zmniejszyłoby zapotrzebowanie na standardowe komórki logiczne, ale Vitis 2025.1 to uniemożliwił.
+\begin{lstlisting}
+    #pragma HLS INTERFACE s_axilite port=return      bundle=control
+    #pragma HLS INTERFACE s_axilite port=x           bundle=control
+    #pragma HLS INTERFACE s_axilite port=layer_out   bundle=control
+\end{lstlisting}
+Dodatkowo, zoptymalizowano zarządzanie pamięcią buforów pośrednich. Zamiast pełnego partycjonowania tablic (które drastycznie zwiększa zużycie zasobów rejestrowych), zastosowano partycjonowanie cykliczne (\textit{cyclic partition}) ze współczynnikiem podziału równym cztery:
+\begin{lstlisting}
+    #pragma HLS ARRAY_PARTITION variable=layer2_out cyclic factor=4 dim=0
+\end{lstlisting}
+Tak przygotowany kod C++ został następnie poddany procesowi kompilacji w środowisku \textbf{Vitis HLS}, co ostatecznie pozwoliło na wygenerowanie bloku IP gotowego do wgrania na układ FPGA.
+
+Podczas procesu syntezy napotkano na istotne ograniczenia środowiska kompilatora. Wersja narzędzia \textbf{Vitis 2025.1} nie wspierała poprawnie dyrektywy \texttt{\#pragma DATAFLOW} dla tego specyficznego przepływu, co uniemożliwiło zastosowanie wysoce zoptymalizowanego interfejsu strumieniowego. Z tego powodu wejście zaimplementowano w oparciu o uniwersalną, ale znacznie wolniejszą magistralę \textbf{s\_axilite}, która w toku dalszych testów okazała się głównym wąskim gardłem całego systemu.
+
+\section{Testy}
+W celu sprawdzenia wyników na poszczególnych urządzeniach wykonano szereg testów, opisanych poniżej, z najważniejszymi fragmentami kodu.
+
+\subsection{Weryfikacja poprawności modelu i pomiar dokładności}
+Pierwszym etapem badań była weryfikacja poprawności klasyfikacji na zbiorze testowym, składającym się z dziesięciu tysięcy obrazów. Przed rozpoczęciem wnioskowania (inferencji), model przełączono w tryb ewaluacji:
+\begin{lstlisting}
+    model_to_test.eval() 
+\end{lstlisting}
+Następnie, aby zminimalizować zużycie pamięci i przyspieszyć obliczenia, wyłączono śledzenie gradientów za pomocą odpowiedniego menedżera kontekstu w bibliotece \textbf{PyTorch}:
+\begin{lstlisting}
+    with torch.no_grad(): 
+\end{lstlisting}
+Wewnątrz pętli testowej zachowano spójność z procesem treningowym. Każda paczka danych, której wymiary różniły się od docelowych, była dynamicznie skalowana do rozmiaru $14\times14$ pikseli przy użyciu interpolacji dwuliniowej (\textit{bilinear interpolation}):
+\begin{lstlisting}
+        if images.shape[2:] != (14, 14):
+            images = F.interpolate(images, size=(14, 14), mode='bilinear', align_corners=False)
+\end{lstlisting}
+Po przetransferowaniu wektorów wejściowych na docelowe urządzenie obliczeniowe (CPU lub GPU), wykonywano propagację w przód. Do wyznaczenia ostatecznej predykcji wykorzystano funkcję \textit{max}, która zwracała indeks klasy o najwyższym prawdopodobieństwie wyliczonym przez model:
+\begin{lstlisting}
+        outputs = model_to_test(images)
+        _, predicted = torch.max(outputs.data, 1)
+\end{lstlisting}
+Liczba poprawnych predykcji była na bieżąco sumowana poprzez porównanie wyników z rzeczywistymi etykietami. Całkowity czas trwania procesu inferencji dla pełnego zbioru danych mierzono wykorzystując precyzyjny zegar sprzętowy z biblioteki \textbf{time}:
+\begin{lstlisting}
+    start_time = time.perf_counter()
+    # ... petla inferencyjna ...
+    end_time = time.perf_counter()
+\end{lstlisting}
+Tak przygotowana funkcja testowa została uruchomiona niezależnie dla procesora oraz karty graficznej, stanowiąc podstawę do weryfikacji poprawności architektury przed bardziej złożonymi pomiarami wydajnościowymi.
+
+\subsection{Pomiar przepustowości i utylizacji zasobów}
+Kolejnym etapem była ocena wydajności modelu pod kątem przepustowości, definiowanej jako liczba obrazów przetwarzanych w ciągu jednej sekundy. 
+Testy przeprowadzono dla pełnego zbioru testowego, 
+oddzielnie dla jednostki centralnej oraz karty graficznej.
+
+W przypadku testów na procesorze, 
+do monitorowania obciążenia sprzętowego wykorzystano bibliotekę \textbf{psutil}. 
+Pomiar utylizacji inicjowano przed rozpoczęciem pętli testowej, 
+a odczytu dokonywano natychmiast po jej zakończeniu:
+\begin{lstlisting}
+    psutil.cpu_percent(interval=None) 
+\end{lstlisting}
+Dla karty graficznejkonieczne było zastosowanie specjalistycznej biblioteki \textbf{pynvml} (NVIDIA Management Library), 
+która umożliwia niskopoziomowy odczyt parametrów układu. 
+Po zainicjowaniu biblioteki pobierano uchwyt do pierwszego dostępnego urządzenia:
+\begin{lstlisting}
+    pynvml.nvmlInit()
+    handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+\end{lstlisting}
+Z uwagi na asynchroniczny charakter operacji wykonywanych na kartach graficznych, przed rozpoczęciem pomiaru czasu wymuszono synchronizację strumieni obliczeniowych. Gwarantowało to, że czas rejestrowano dopiero w momencie fizycznego zakończenia wszystkich wcześniejszych procesów na GPU:
+\begin{lstlisting}
+    torch.cuda.synchronize()
+    start_time = time.perf_counter()
+\end{lstlisting}
+Podczas iteracji przez zbiór danych na GPU, oprócz samego wnioskowania, w czasie rzeczywistym odpytywano układ o jego chwilowy pobór mocy. Wartość tę, domyślnie zwracaną w miliwatach, konwertowano do watów i zapisywano w tablicy w celu późniejszego wyciągnięcia średniej:
+\begin{lstlisting}
+        power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0
+\end{lstlisting}
+Po zakończeniu pętli ponownie wywoływano funkcję synchronizującą, po czym zatrzymywano zegar. Ostateczną przepustowość dla obu platform obliczano dzieląc całkowitą liczbę przetworzonych obrazów przez zarejestrowany czas wykonania całego bloku kodu.
+
+\subsection{Analiza skalowalności oraz opóźnień czasowych}
+Trzeci etap badań koncentrował się na charakterystyce czasowej modeli, kluczowej dla systemów działających w czasie rzeczywistym. Aby odizolować sam czas obliczeń od narzutu związanego z odczytem plików z dysku, testy przeprowadzono z wykorzystaniem syntetycznych danych wygenerowanych funkcją \textit{randn}:
+\begin{lstlisting}
+    dummy_input = torch.randn(b, 1, 14, 14).to(device)
+\end{lstlisting}
+Generowanie tensorów odbywało się ściśle poza pętlami mierzącymi czas. Dodatkowo, przed każdym właściwym pomiarem wprowadzono fazę rozgrzewkową (\textit{warm-up}). Polegała ona na wykonaniu kilku pustych iteracji wnioskowania w celu wybudzenia układów ze stanów oszczędzania energii oraz zainicjowania pamięci podręcznej. Dla układu GPU wymuszano następnie twardą synchronizację:
+\begin{lstlisting}
+    for _ in range(5): 
+        _ = model(dummy_input)
+    if device.type == 'cuda': torch.cuda.synchronize()
+\end{lstlisting}
+
+Pierwszy test w tym bloku badał wpływ rozmiaru paczki danych (\textit{Batch Size}) na całkowitą przepustowość. Pomiary wykonano dla rozmiarów paczek skalowanych potęgą dwójki (od 1 do 1024). Ze względu na niewielki czas pojedynczej inferencji, dla każdego rozmiaru paczki wykonywano serię pętli, a cały eksperyment powtarzano dziesięciokrotnie w celu wyciągnięcia wiarygodnej średniej arytmetycznej.
+
+Drugi test miał na celu zbadanie opóźnienia (\textit{latency}) oraz jego stabilności, czyli zjawiska fluktuacji opóźnień (tzw. \textit{jitter}). W tym wariancie model przetwarzał wyłącznie pojedyncze obrazy (rozmiar paczki równy jeden). Mierzono dokładny czas trwania tysiąca niezależnych inferencji:
+\begin{lstlisting}
+    with torch.no_grad():
+        for _ in range(ITERATIONS):
+            start_time = time.perf_counter()
+            _ = model(dummy_data)
+            if device.type == 'cuda': torch.cuda.synchronize()
+            end_time = time.perf_counter()
+            
+            latencies.append((end_time - start_time) * 1000)
+\end{lstlisting}
+Zebrane w ten sposób dane w milisekundach pozwoliły nie tylko na wyznaczenie średniego opóźnienia dla platform CPU i GPU, ale również na obliczenie odchylenia standardowego za pomocą biblioteki \textbf{NumPy} (\textit{np.std}). Zapewniło to wgląd w determinizm czasowy badanych architektur.
+
+\subsection{Weryfikacja sprzętowa na platformie PYNQ}
+Ostatnim etapem prac metodologicznych była weryfikacja wygenerowanego akceleratora sprzętowego bezpośrednio na układzie logicznym. Do komunikacji procesora nadrzędnego (ARM) z układem FPGA wykorzystano środowisko \textbf{PYNQ} bazujące na języku Python. Inicjalizacja środowiska testowego polegała na wgraniu pliku binarnego oraz przypisaniu uchwytu do wygenerowanego bloku IP:
+\begin{lstlisting}
+    overlay = Overlay("./tiny_cnn_sec.bit")
+    model_fpga = overlay.myproject_0
+\end{lstlisting}
+Zasadnicza różnica w testowaniu układu FPGA, względem architektur procesorowych, polegała na konieczności niskopoziomowego zarządzania pamięcią oraz formatem danych. Przed wysłaniem obrazu wejściowego, znormalizowane wartości zmiennoprzecinkowe konwertowano na zdefiniowany na etapie HLS format stałoprzecinkowy (\textit{ap\_fixed<16,6>}). Ponieważ aż dziesięć bitów przeznaczono na część ułamkową, wartości mnożono przez $2^{10}$. Konieczne było również zaimplementowanie programowej obsługi liczb ujemnych (wynikających z procesu normalizacji) z wykorzystaniem kodu uzupełnień do dwóch. Zapis do pamięci akceleratora odbywał się sekwencyjnie, wykorzystując magistralę wejścia-wyjścia odwzorowaną w pamięci (MMIO - \textit{Memory-Mapped I/O}) w standardzie AXI Lite:
+\begin{lstlisting}
+    fixed_val = float_to_ap_fixed(img[i], total_bits=16, frac_bits=10)
+    model_fpga.write(ADDR_X_BASE + (i * 4), fixed_val)
+\end{lstlisting}
+Proces wnioskowania inicjowano poprzez bezpośredni, niskopoziomowy zapis do rejestru sterującego (pod adresem \texttt{0x00}). Zamiast polegać na wysokopoziomowym API, procesor ARM aktywnie oczekiwał na zakończenie obliczeń, odczytując rejestr z zastosowaniem maski bitowej (\texttt{\& 0x02}) w celu monitorowania sprzętowej flagi \textit{AP\_DONE}, po czym natychmiastowo czyścił sygnał startowy:
+\begin{lstlisting}
+    model_fpga.write(0x00, 0x01)
+    while (model_fpga.read(0x00) & 0x02) == 0:
+        pass
+    model_fpga.write(0x00, 0x00)
+\end{lstlisting}
+Odczytane z układu wyniki wyjściowe również wymagały maskowania bitowego i obsługi najstarszego bitu znaku, aby poprawnie sparsować ujemne predykcje z powrotem do zmiennych środowiska Python. Po ich konwersji, na ich podstawie wyznaczano ostateczną predykcję używając funkcji \textit{argmax}.
+
+Przygotowany w ten sposób potok komunikacyjny posłużył do przeprowadzenia analogicznych testów jak w przypadku platform CPU i GPU.
+
+\subsection{Pomiary wydajnościowe na układzie FPGA}
+Wykorzystując zdefiniowany potok komunikacyjny, przeprowadzono serię testów wydajnościowych układu FPGA. Pierwszym krokiem była weryfikacja wpływu kwantyzacji wag na ostateczną dokładność modelu. W tym celu wczytano zbiór testowy bezpośrednio do pamięci układu ARM, a następnie przetworzono wszystkie obrazy sekwencyjnie, zliczając poprawne predykcje:
+\begin{lstlisting}
+    if predicted_class == y_test[idx]:
+        correct_predictions += 1
+\end{lstlisting}
+Następnie zmierzono całkowitą przepustowość (FPS) dla paczki stu losowych obrazów oraz opóźnienie i jego odchylenie standardowe na dystansie tysiąca iteracji.
+
+Kluczowym elementem weryfikacji sprzętowej, odróżniającym ją od testów programowych, było profilowanie narzutu komunikacyjnego. Ponieważ interfejs \textbf{AXI Lite} charakteryzuje się opóźnieniami w dostępie do pamięci, cały proces wnioskowania podzielono na trzy etapy mierzone niezależnymi licznikami czasu: 
+\begin{lstlisting}
+    t_start_write = time.perf_counter()
+    # ... zapis MMIO (Python -> FPGA)
+    t_start_compute = time.perf_counter()
+    # ... sprzetowe obliczenia (IP Core)
+    t_start_read = time.perf_counter()
+    # ... odczyt wynikow MMIO (FPGA -> Python)
+\end{lstlisting}
+Rozbicie to pozwoliło na precyzyjną identyfikację tzw. wąskiego gardła (\textit{bottleneck}) w systemie i odizolowanie fizycznego czasu pracy układu krzemowego od czasu niezbędnego na transfer danych.
+
+\subsection{Agregacja wyników i analiza efektywności energetycznej}
+Ostatnim etapem prac badawczych było zestawienie danych pozyskanych z platform CPU, GPU oraz FPGA w celu wyznaczenia ich efektywności energetycznej. 
+Parametr ten zdefiniowano jako liczbę przetworzonych obrazów na jeden wat pobieranej mocy (FPS/W).
+
+Dla karty graficznej wykorzystano średnią wartość poboru mocy zmierzoną dynamicznie w trakcie testów za pomocą biblioteki \textit{pynvml}. Dla procesora centralnego przyjęto referencyjną wartość TDP pod obciążeniem na poziomie 45 W, natomiast dla energooszczędnego układu logicznego założono średni pobór mocy równy 2.5 W. Efektywność obliczono dzieląc uprzednio zmierzoną przepustowość przez moc każdej z jednostek:
+\begin{lstlisting}
+    df_final['Efektywnosc [obr/Watt-s]'] = df_final['Throughput [obr/s]'] / df_final['Pobor Mocy [W]']
+\end{lstlisting}
+Na podstawie zagregowanych danych w strukturze \textit{DataFrame} biblioteki \textbf{Pandas}, wygenerowano ostateczne wykresy porównawcze.
+
+\section{Wyniki eksperymentów}
+
+\subsection{Parametry modelu i proces uczenia}
+Skonstruowany model splotowej sieci neuronowej charakteryzuje się rozmiarem 0.0057 MB i składa się z 1490 trenowalnych parametrów. Proces uczenia przeprowadzono na przestrzeni 10 epok, podczas których wartość funkcji straty systematycznie malała. Początkowa wartość błędu w pierwszej epoce wynosiła 0.1080, natomiast po zakończeniu dziesiątej epoki osiągnęła zadowalający poziom 0.0969.
+
+\subsection{Dokładność modelu (Accuracy)}
+Tabela \ref{tab:accuracy} prezentuje wyniki pomiaru dokładności klasyfikacji na zbiorze testowym dla wszystkich trzech badanych platform. W przypadku platform CPU i GPU dokładność była identyczna i wyniosła 97.11\%. Z kolei implementacja sprzętowa na układzie FPGA odnotowała spadek poprawnych predykcji, a jej wynik wyniósł 11.70\%.
+
+\begin{table}[H]
+\centering
+\caption{Porównanie dokładności modelu na różnych platformach}
+\label{tab:accuracy}
+\begin{tabular}{|l|c|}
+\hline
+\textbf{Platforma} & \textbf{Dokładność (Accuracy)} \\ \hline
+CPU (Ryzen 7 5800H) & 97.11\% \\ \hline
+GPU (RTX 3060) & 97.11\% \\ \hline
+FPGA (Zybo Z7-20) & 11.70\% \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Analiza opóźnień (Latency i Jitter)}
+W Tabeli \ref{tab:latency} zestawiono wyniki pomiarów czasu przetwarzania pojedynczego obrazu (\textit{Batch Size = 1}). Zmierzono średnie opóźnienie (\textit{latency}) oraz odchylenie standardowe (\textit{jitter}), reprezentujące stabilność czasową platform.
+
+\begin{table}[H]
+\centering
+\caption{Średnie opóźnienie i jitter dla pojedynczej inferencji}
+\label{tab:latency}
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Platforma} & \textbf{Średnia latencja [ms]} & \textbf{Jitter [ms]} \\ \hline
+CPU (Ryzen 7 5800H) & 0.113 & 0.068 \\ \hline
+GPU (RTX 3060) & 0.278 & 0.076 \\ \hline
+FPGA (Zybo Z7-20) & 18.833 & 0.554 \\ \hline
+\end{tabular}
+\end{table}
+
+Wizualizację rozkładu opóźnień dla poszczególnych inferencji przedstawiono za pomocą histogramów. Na Rysunku \ref{fig:hist_cgpu} zaprezentowano rozkład dla procesora centralnego oraz karty graficznej, natomiast na Rysunku \ref{fig:hist_zybo} rozkład dla układu FPGA.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\textwidth]{HistogramLetencjiCGPU.png}
+    \caption{Histogram opóźnień (\textit{jitter}) dla pojedynczej inferencji na platformach CPU i GPU.}
+    \label{fig:hist_cgpu}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\textwidth]{HistogramLetencjiZybo.png}
+    \caption{Histogram opóźnień (\textit{jitter}) dla pojedynczej inferencji na platformie FPGA, uwzględniający narzut komunikacyjny interfejsu AXI Lite.}
+    \label{fig:hist_zybo}
+\end{figure}
+
+Analizując stabilność czasową (\textit{jitter}) platformy FPGA należy podkreślić, że zmierzone odchylenie standardowe nie wynika z niedeterminizmu samego krzemu, lecz z narzutu systemu operacyjnego (Linux Ubuntu) oraz środowiska interpretera Python działających na procesorze ARM platformy PYNQ. Sam układ logiczny, po otrzymaniu sprzętowego sygnału \texttt{AP\_START}, wykonuje obliczenia w ściśle określonej, stałej co do pojedynczego cyklu zegara liczbie taktów.
+
+W celu szczegółowego zbadania relatywnie wysokich opóźnień uzyskiwanych na platformie FPGA, w Tabeli \ref{tab:fpga_overhead} zaprezentowano profilowanie pojedynczego cyklu wnioskowania. Zestawienie to odseparowuje rzeczywisty czas pracy układu krzemowego od narzutu magistrali PYNQ/AXI Lite.
+
+\begin{table}[H]
+\centering
+\caption{Profilowanie czasu wykonania na platformie FPGA}
+\label{tab:fpga_overhead}
+\begin{tabular}{|l|c|}
+\hline
+\textbf{Etap przetwarzania} & \textbf{Czas [ms]} \\ \hline
+Zapis danych (Python $\rightarrow$ FPGA) & 25.822 \\ \hline
+Obliczenia sprzętowe (FPGA Core) & 1.648 \\ \hline
+Odczyt wyników (FPGA $\rightarrow$ Python) & 2.191 \\ \hline
+\end{tabular}
+\end{table}
+
+Powyższe wyniki jednoznacznie obnażają komunikacyjne wąskie gardło wykorzystanej architektury. Sam sprzętowy rdzeń obliczeniowy rozwiązuje równania sieci neuronowej w czasie zaledwie 1.648 ms, co stanowi zaledwie 5.6\% całkowitego czasu inferencji. Zdecydowana większość, bo aż ponad 87\% czasu trwania cyklu, jest marnowana wyłącznie na transfer danych wejściowych przez wolną magistralę AXI Lite.
+
+Wizualizację tego zjawiska przedstawiono na Rysunku \ref{fig:pie_chart}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\textwidth]{pie.jpg}
+    \caption{Wykres kołowy opisujący procentowy udział poszczególnych etapów przetwarzania danych w czasie pojedynczej inferencji na platformie FPGA.}
+    \label{fig:pie_chart}
+\end{figure}
+
+\subsection{Przepustowość i skalowanie (Throughput)}
+Na Rysunku \ref{fig:throughput_base} zaprezentowano bazowe zestawienie przepustowości dla jednostek CPU i GPU, zmierzone na docelowym zbiorze testowym w standardowych warunkach ewaluacji.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{przepustowosc.png}
+    \caption{Zestawienie bazowej przepustowości dla pełnego zbioru danych.}
+    \label{fig:throughput_base}
+\end{figure}
+
+Tabela \ref{tab:throughput_batch} oraz powiązany z nią Rysunek \ref{fig:throughput_scaling} przedstawiają wpływ rozmiaru paczki danych (\textit{Batch Size}) na maksymalną syntetyczną przepustowość wyrażoną w liczbie przetwarzanych obrazów na sekundę (obr/s). Ze względu na ograniczenia implementacyjne HLS (brak optymalizacji potoku pod kątem paczkowania), układ FPGA testowano wyłącznie dla przetwarzania sekwencyjnego, uzyskując stałą przepustowość na poziomie około 50 obr/s.
+
+\begin{table}[H]
+\centering
+\caption{Skalowanie przepustowości dla różnych rozmiarów paczek danych}
+\label{tab:throughput_batch}
+\begin{tabular}{|r|r|r|}
+\hline
+\textbf{Batch Size} & \textbf{CPU Throughput [obr/s]} & \textbf{GPU Throughput [obr/s]} \\ \hline
+1 & 9 852.02 & 4 207.91 \\ \hline
+2 & 9 560.54 & 8 342.24 \\ \hline
+4 & 18 682.39 & 16 288.17 \\ \hline
+8 & 34 638.24 & 30 009.66 \\ \hline
+16 & 62 623.48 & 58 720.74 \\ \hline
+32 & 123 182.08 & 121 402.80 \\ \hline
+64 & 190 353.72 & 222 243.37 \\ \hline
+128 & 348 123.92 & 487 379.19 \\ \hline
+256 & 436 895.05 & 988 781.09 \\ \hline
+512 & 492 358.75 & 1 927 067.36 \\ \hline
+1024 & 608 303.00 & 2 300 463.36 \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{przepustowoscskalowanie.png}
+    \caption{Skalowanie przepustowości względem rozmiaru paczki (Batch Size) w skali logarytmicznej.}
+    \label{fig:throughput_scaling}
+\end{figure}
+
+\subsection{Zużycie zasobów FPGA (Resource Footprint)}
+Tabela \ref{tab:fpga_resources} przedstawia wyniki implementacji modelu splotowej sieci neuronowej w układzie Zynq-7020, odczytane z raportu środowiska Vivado po procesie pełnej syntezy i implementacji. 
+
+Warto podkreślić, że tak prosta architektura zajmuje już blisko 26\% dostępnych komórek LUT. Jest to istotna obserwacja -- wygenerowany automatycznie przez narzędzie \textbf{hls4ml} kod nie korzysta w pełni efektywnie z bloków DSP i nie generuje wszystkich możliwych optymalizacji sprzętowych. Z drugiej strony należy zauważyć, że uruchomienie modelu na jednostkach CPU lub GPU wiąże się z narzutem setek megabajtów pamięci operacyjnej na biblioteki uruchomieniowe (np. PyTorch, CUDA), podczas gdy FPGA realizuje proces wnioskowania bezpośrednio na poziomie bramek logicznych, bez potrzeby utrzymywania systemu operacyjnego w samej warstwie sprzętowej.
+
+\begin{table}[H]
+\centering
+\caption{Zużycie zasobów układu FPGA (Zybo Z7-20, xc7z020)}
+\label{tab:fpga_resources}
+\begin{tabular}{|l|r|r|r|}
+\hline
+\textbf{Zasób} & \textbf{Użyte} & \textbf{Dostępne} & \textbf{Wykorzystanie [\%]} \\ \hline
+Slice LUTs & 13 808 & 53 200 & 25.95\% \\ \hline
+Slice Reg. (FF) & 6 536 & 106 400 & 6.14\% \\ \hline
+F7 Muxes & 21 & 26 600 & 0.08\% \\ \hline
+Slice & 4 182 & 13 300 & 31.45\% \\ \hline
+LUT as Logic & 13 710 & 53 200 & 25.77\% \\ \hline
+LUT as Memory & 98 & 17 400 & 0.56\% \\ \hline
+Block RAM & 8.5 & 140 & 6.07\% \\ \hline
+DSPs & 11 & 220 & 5.00\% \\ \hline
+BUFGCTRL & 1 & 32 & 3.13\% \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Pobór mocy i efektywność energetyczna}
+Ostateczne zestawienie badanych platform pod kątem zużycia energii elektrycznej zaprezentowano w Tabeli \ref{tab:efficiency} oraz na Rysunku \ref{fig:efficiency}. Efektywność energetyczną zdefiniowano jako iloraz uzyskanej przepustowości standardowej (z pętli głównej) i pobieranej w tym czasie mocy, co określa ostateczną liczbę przetworzonych obrazów na jeden dżul energii (FPS/W).
+
+\begin{table}[H]
+\centering
+\caption{Porównanie przepustowości, poboru mocy i efektywności energetycznej}
+\label{tab:efficiency}
+\begin{tabular}{|l|r|r|r|}
+\hline
+\textbf{Platforma} & \textbf{Przepustowość [FPS]} & \textbf{Pobór mocy [W]} & \textbf{Efektywność [FPS/W]} \\ \hline
+CPU (Ryzen 7 5800H) & 4 910.62 & 45.0 & 109.12 \\ \hline
+GPU (RTX 3060) & 4 938.37 & 11.2 & 441.08 \\ \hline
+FPGA (Zybo Z7-20) & 48.47 & 2.5 & 19.39 \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{Przepustowosc3.png}
+    \caption{Porównanie optymalnej przepustowości oraz wynikającej z niej efektywności energetycznej.}
+    \label{fig:efficiency}
+\end{figure}
+
+\newpage
+\section{Wnioski i kierunki dalszego rozwoju}
+Przeprowadzone badania pozwoliły na kompleksowe porównanie trzech różnych platform obliczeniowych w kontekście wnioskowania splotowej sieci neuronowej. Analiza zebranych wyników prowadzi do następujących konkluzji:
+
+Procesor centralny (AMD Ryzen 7 5800H) osiągnął najniższe opóźnienia (zaledwie 0.113 ms) w scenariuszu przetwarzania pojedynczych próbek, zachowując przy tym wysoką dokładność na poziomie 97.11\%. Czyni to architekturę CPU idealnym wyborem do prostych zadań czasu rzeczywistego, gdzie paczkowanie danych jest niemożliwe.
+
+Karta graficzna (NVIDIA RTX 3060) absolutnie dominuje pod względem przepustowości przy dużych rozmiarach paczek, osiągając wynik rzędu 2.3 miliona obrazów na sekundę dla Batch Size równego 1024. Wykazała się również znakomitą efektywnością energetyczną, co jest zasługą wysokiego zrównoleglenia operacji macierzowych oraz bardzo niskiego poboru mocy (10.9 W) przy tak niewielkim modelu sieci.
+
+Z kolei układ FPGA (Zybo Z7-20) w obecnej konfiguracji napotkał na istotne ograniczenia. Wąskim gardłem całego systemu okazał się interfejs komunikacyjny oparty na magistrali AXI Lite i interpreterze języka Python, którego obsługa pochłania ponad 87\% całkowitego czasu wnioskowania. Same sprzętowe obliczenia w krzemie zajmują zaledwie 1.648 ms, co dobitnie świadczy o realnym, potencjale tego układu. Dodatkowo zaobserwowano drastyczny spadek dokładności predykcji do poziomu 11.70\% (względem 97.11\% dla platform CPU/GPU). Było to prawdopodobnie wynikiem ostrzeżeń zgłaszanych przez kompilator Vitis 2025.1 na etapie syntezy HLS oraz błędów wynikających z kwantyzacji zmiennych do formatu stałoprzecinkowego \textit{ap\_fixed<16,6>}.
+
+Aby przezwyciężyć obecne ograniczenia i poprawić wyniki akceleracji na platformie FPGA, można rozważyć następujące główne kierunki dalszego rozwoju:
+\begin{itemize}
+    \item \textbf{Przebudowa interfejsu pamięci:} Zastąpienie powolnej magistrali AXI Lite dedykowanym modułem AXI DMA (\textit{Direct Memory Access}). Pozwoliłoby to na wysokowydajny, blokowy transfer całego obrazu w ramach jednej transakcji, całkowicie eliminując narzut interpretera języka Python i potencjalnie zwiększając przepustowość o kilka rzędów wielkości.
+    \item \textbf{Zmiana łańcucha narzędziowego:} Rezygnacja z automatycznej translacji narzędziem \textbf{hls4ml} na rzecz samodzielnej implementacji w HLS lub wykorzystania wysoce zoptymalizowanych, nowoczesnych narzędzi, takich jak biblioteki Brevitas w połączeniu z frameworkiem FINN. Takie podejście umożliwi precyzyjniejsze zarządzanie procesem kwantyzacji (co powinno przywrócić pierwotną dokładność sieci) oraz lepsze zagospodarowanie bloków DSP kosztem zmniejszonego zużycia komórek LUT.
+    \item \textbf{Implementacja trybu strumieniowego:} Przejście na architekturę strumieniową wejścia/wyjścia (\textit{io\_stream}), co będzie wymagało rozwiązania obecnych konfliktów konfiguracyjnych z dyrektywą \texttt{\#pragma DATAFLOW} w nowszych wersjach oprogramowania Vitis.
+\end{itemize}
+
+\end{document}
